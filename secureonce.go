@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type SecureOnce struct {
@@ -11,15 +12,17 @@ type SecureOnce struct {
 
 	done atomic.Bool
 	checkReset atomic.Bool
+	stopReset atomic.Bool
 	thereIsLeader atomic.Bool
-	channels []chan(error)
 	m sync.Mutex
 	escapeFunc atomic.Pointer[func() bool]
+
+	channels []chan(error)
 }
 
-func (o *SecureOnce) Do(f func(*error), s func() bool) (err error) {
+func (o *SecureOnce) Do(f func() error, s *func() bool, snd int, ms int) (err error) {
 	if o.done.Load() {
-		if o.checkReset.CompareAndSwap(false, true) { go o.reset() } 
+		if o.checkReset.CompareAndSwap(false, true) && s != nil { go o.reset(snd, ms) } 
 		return nil 
 	}
 	o.m.Lock()
@@ -40,9 +43,9 @@ func (o *SecureOnce) Do(f func(*error), s func() bool) (err error) {
 			case error:
 				err = _r
 			case string:
-				err = fmt.Errorf("panic recovered: %v", _r)
+				err = fmt.Errorf("panic recovered in principal do function: %v", _r)
 			default:
-				err = fmt.Errorf("Error inesperado en la funcion principal de Do: %v", _r)
+				err = fmt.Errorf("panic recovered in principal do function: %v", _r)
 			}
 		}
 		o.m.Lock()
@@ -54,23 +57,31 @@ func (o *SecureOnce) Do(f func(*error), s func() bool) (err error) {
 		o.m.Unlock()
 	}()
 	if !o.done.Load() {
-		f(&err)
+		err = f()
 		if err == nil {
-			if s != nil && o.escapeFunc.Load() == nil { o.escapeFunc.Store(&s) }
+			if s != nil { o.escapeFunc.Store(s) }
 			o.done.Store(true)
 		}
 	}
 	return err
 }
 
-func (o *SecureOnce) reset() {
+func (o *SecureOnce) reset(snd int, ms int) {
 	defer func() {
 		o.checkReset.Store(false)
-		if r := recover(); r != nil { fmt.Println("Error inesperado en funcion de escape: ", r) }
+		if r := recover(); r != nil { fmt.Println("panic recovered in escape function: ", r) }
 	}()
 	if f := o.escapeFunc.Load(); f != nil {
-		if fn := *f; fn() { o.escapeFunc.Store(nil); o.done.Store(false) }
+		for range snd {
+			if o.stopReset.CompareAndSwap(true, false) { break }
+			if fn := *f; fn() { o.escapeFunc.Store(nil); o.done.Store(false); break }
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+		}
 	}
+}
+
+func (o *SecureOnce) StopReset() {
+	o.stopReset.Store(true)
 }
 
 type noCopy struct {}
