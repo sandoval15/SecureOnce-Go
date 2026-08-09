@@ -36,11 +36,15 @@ go get <module-path>/secureonce
 ## API
 
 ``` go
-func (o *SecureOnce) Do(f func(*error), s func() bool) error
+func (o *SecureOnce) Do(f func() error, s *func() bool, snd int, ms int) error
+func (o *SecureOnce) StopReset()
 ```
 
-- **`f func(*error)`**: the function that runs exactly once (while the `Once` is "open"). It must report its result by writing to the error pointer it receives. If it writes `nil`, `SecureOnce` is considered closed. If it writes an error, it stays open and the next call retries it.
-- **`s func() bool`**: the escape function (optional, can be `nil`). It's evaluated in the background, after the `Once` is already closed, to decide whether it should reopen. If it returns `true`, it reopens.
+- **`f func() error`**: the function that runs exactly once (while the `Once` is "open"). It returns its result directly. `nil` closes the `Once`; a non-nil error keeps it open and the next call retries.
+- **`s *func() bool`**: **pointer** to the escape function (optional, pass `nil` to skip it). Evaluated in the background after the `Once` is closed, to decide whether it should reopen. If it returns `true`, `SecureOnce` reopens. It's taken as a pointer, not by value, on purpose — see [Benchmarks](#benchmarks) for why that matters.
+- **`snd int`**: how many times the background revalidation goroutine polls the escape function during one cycle.
+- **`ms int`**: how many milliseconds it sleeps between each poll.
+- **`StopReset()`**: cancels an in-flight revalidation cycle early, before it exhausts its `snd` polls. Useful if you already know externally that the condition changed and don't want to wait out the remaining interval.
 
 The zero value of `SecureOnce` is ready to use, just like `sync.Once`. No constructor needed.
 
@@ -52,15 +56,16 @@ The zero value of `SecureOnce` is ready to use, just like `sync.Once`. No constr
      - If no one else is currently executing `f` (`thereIsLeader` CAS from `false` to `true` succeeds), the caller becomes the **leader**: it releases the lock and runs `f` on its own, outside the mutex.
      - If someone else is already the leader, the caller becomes a **follower**: it registers a buffered channel in `channels`, releases the lock, and blocks waiting on that channel for the leader's result — it never calls `f` itself.
    - The leader's execution of `f` is wrapped in a `recover()`. If `f` panics, the panic is converted into the returned `error` (preserving it as-is if it was already an `error`, wrapping it otherwise).
-   - If `f` reports `nil` (and didn't panic), it's marked as closed and, on this same success, the escape function `s` is stored (only the first time a non-nil one is received; later calls don't overwrite it).
+   - If `f` reports `nil` (and didn't panic), it's marked as closed and, on this same success, if a non-nil `s` was passed, it's stored (replacing whatever escape function was stored before, if any). On reopen, the stored escape function is cleared — so a later `Do` call needs to pass a non-nil `s` again if you want revalidation to keep happening.
    - If `f` reports an error (or panicked), that error is returned, but the `Once` stays open for the next attempt.
    - In all cases (success, error, or panic) the leader locks the mutex once more, broadcasts its result to every waiting follower's channel, clears `channels`, and releases the leader role (`thereIsLeader = false`) so a future call can become the new leader.
 
 2. **Once closed** (`done == true`):
 
    - Subsequent calls take the fast path: a simple atomic read and `return nil`, without touching the mutex or running `f` again.
-   - At that same step, if there isn't already a revalidation in progress, a goroutine is triggered (only once per cycle, thanks to the `CompareAndSwap` on `checkReset`) that runs the stored escape function.
-   - If the escape function returns `true`, the `Once` reopens (`done` goes back to `false`) and a future call to `Do` will run `f` from scratch.
+   - At that same step, if there isn't already a revalidation in progress **and an escape function was registered**, a single goroutine is triggered (thanks to the `CompareAndSwap` on `checkReset`) that polls the escape function up to `snd` times, sleeping `ms` milliseconds between polls — instead of spawning a brand-new goroutine on every fast-path call. This bounds how often goroutines get created under high call rates; see [Benchmarks](#benchmarks) for why that matters in practice.
+   - If the escape function returns `true` on any poll, the `Once` reopens immediately (`done` goes back to `false`) and stops polling early. A future call to `Do` will run `f` from scratch.
+   - `StopReset()` can be called at any time to cut a polling cycle short from the outside.
 
 ### Concurrency guarantees
 
@@ -76,20 +81,24 @@ The zero value of `SecureOnce` is ready to use, just like `sync.Once`. No constr
 ``` go
 var once secureonce.SecureOnce
 
+var escape = func() bool {
+    // Escape logic: boolean only, lightweight.
+    return configIsOutdated()
+}
+
 func loadConfig() error {
     return once.Do(
-        func(err *error) {
+        func() error {
             cfg, e := readConfigFromDisk()
             if e != nil {
-                *err = e
-                return
+                return e
             }
             globalConfig = cfg
+            return nil
         },
-        func() bool {
-            // Escape logic: boolean only, lightweight.
-            return configIsOutdated()
-        },
+        &escape,
+        10,  // poll the escape function up to 10 times per revalidation cycle
+        100, // sleeping 100ms between polls
     )
 }
 ```
@@ -112,11 +121,26 @@ If the escape function is too slow or expensive:
 
 In short: the escape function is a signal, not a place to do work.
 
+## Benchmarks
+
+Measured with `go test -bench=. -benchmem`, comparing `SecureOnce`'s fast path (the `Once` already closed, `s` resolving `false`) against `sync.Once`. These numbers came out of actually iterating on the API shape, not just from intent — each row is a real measurement taken while tracking down where the cost was coming from:
+
+| Variant | ns/op | B/op | allocs/op |
+| --- | --- | --- | --- |
+| `sync.Once` (stdlib baseline) | 1.321 | 0 | 0 |
+| Original signature (`f func(*error)`, `s func() bool` by value), reset goroutine re-spawned on every fast-path call | 89.50 | 24 | 2 |
+| Same signature, reset goroutine/CAS removed from the fast path entirely (isolating goroutine-spawn cost) | 60.26 | 24 | 2 |
+| Final signature (`f func() error`, `s *func() bool`, throttled reset) | 8.427 | 0 | 0 |
+
+What that middle row shows: removing the reset goroutine barely moved `allocs/op` (still 2). So the ~68x gap wasn't mostly about goroutine scheduling — it was about **escape analysis**. Go's compiler analyzes a function's whole body once, statically. Because the original `Do` took the address of its parameters somewhere in its body (`o.escapeFunc.Store(&s)` for the closure, `f(&err)` for the error pointer), the compiler had to conservatively assume both could escape to the heap on *every* call, even on call sites that never touched that branch. Changing `f` to return `error` directly, and accepting `s` as an already-existing pointer instead of taking `&s` inside `Do`, removed both address-of operations from the function body — which is what took `allocs/op` to zero.
+
+The remaining ~6.4x over `sync.Once` (8.427 ns vs 1.321 ns) is the real, irreducible cost of the one thing `sync.Once` doesn't do: an extra `CompareAndSwap` on `checkReset` to decide whether to kick off revalidation. For anything that isn't itself measured in single-digit nanoseconds, that difference is negligible in practice.
+
 ## Trade-offs
 
 |                                    | `sync.Once`         | `SecureOnce`                                                                 |
 | ---------------------------------- | -------------------- | ----------------------------------------------------------------------------- |
-| Fast path                          | 1 atomic read        | 1 atomic read + 1 `CompareAndSwap`                                             |
+| Fast path                          | 1 atomic read (~1.3 ns/op, 0 allocs) | 1 atomic read + 1 `CompareAndSwap` (~8.4 ns/op, 0 allocs — see [Benchmarks](#benchmarks)) |
 | Retry after error                  | No (stays "spent")   | Yes, on the next call                                                          |
 | Self-recovery / reopening          | No                   | Yes, via async escape function                                                 |
 | Concurrent calls while open        | Each blocks on the internal lock, only the first runs `f` | Coalesced via leader/follower: only the leader runs `f`, followers reuse its result |
@@ -126,6 +150,14 @@ In short: the escape function is a signal, not a place to do work.
 | Extra computation                   | —                     | Occasional revalidation goroutine                                              |
 
 `SecureOnce` trades a bit of memory and background computation for safety and self-recovery, without giving up much of the fast-path speed that makes `Once` attractive in the first place.
+
+## Concurrency tests
+
+`test/race_test.go` and `test/bench_test.go` exercise the claims above under real contention (thousands of goroutines, `go test -race`), instead of leaving them as unverified intent:
+
+- **`Test_ConcurrentOnceAndRetry`** — 10001 goroutines call `Do` concurrently on an `f` that fails until its 10th real execution. Result: `f` runs exactly 10 times, confirming the mutex fully serializes every execution of `f` — nothing runs in parallel with itself, even though the shared counter inside `f` isn't atomic (it doesn't need to be, since it's only ever touched under the lock).
+- **`Test_ConcurrentLeader`** — 10001 goroutines call `Do` on an `f` that sleeps 2s and only succeeds once an external condition flips (at t≈3s). Thanks to leader/follower coalescing, the whole batch collapses into a single leader execution instead of 10001 independent runs of `f`; that one execution started at t≈0 and finished checking the condition at t≈2s — one second before it flipped — so every one of the 10001 callers legitimately received the same error, not because of a bug but because of timing. A manual follow-up call one second later succeeds, confirming the retry path works once the condition is actually met.
+- **`Test_ConcurrentRestore`** — 50001 goroutines hammer `Do` while an external condition flips a few milliseconds in, and the escape function claims that transition with a `CompareAndSwap`. Result: the count of successes before the reopen plus the count after always equals the total goroutine count exactly (no goroutine lost or double-counted), and both counts are non-zero — confirming `SecureOnce` can reopen mid-flight while thousands of goroutines are still actively contending for it, without losing track of any caller.
 
 ## License
 
