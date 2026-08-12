@@ -22,7 +22,7 @@ type SecureOnce struct {
 
 func (o *SecureOnce) Do(f func() error, s *func() bool, snd int, ms int) (err error) {
 	if o.done.Load() {
-		if o.checkReset.CompareAndSwap(false, true) && s != nil { go o.reset(snd, ms) } 
+		if s != nil && o.checkReset.CompareAndSwap(false, true) { go o.reset(snd, ms) } 
 		return nil 
 	}
 	o.m.Lock()
@@ -72,6 +72,7 @@ func (o *SecureOnce) reset(snd int, ms int) {
 		if r := recover(); r != nil { fmt.Println("panic recovered in escape function: ", r) }
 	}()
 	if f := o.escapeFunc.Load(); f != nil {
+		o.stopReset.CompareAndSwap(true, false)
 		for range snd {
 			if o.stopReset.CompareAndSwap(true, false) { break }
 			if fn := *f; fn() { o.escapeFunc.Store(nil); o.done.Store(false); break }

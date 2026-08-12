@@ -19,20 +19,19 @@ func Test_ConcurrentOnceAndRetry(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			err := once.Do(func() error {
+			once.Do(func() error {
 				num += 1
 				if num < 10 {
 					return fmt.Errorf("error")
 				}
 				return nil
 			}, nil, 10, 100)
-			if err != nil { return }
 		}()
 	}
 
 	wg.Wait()
 	if num > 10 {
-		fmt.Printf("There should be a maximum of 10 attempts: %d", num)
+		t.Fatalf("There should be a maximum of 10 attempts: %d", num)
 	} else {
 		fmt.Printf("It ran successfully only once after a maximum of 10 retries: %d", num)
 	}
@@ -73,13 +72,12 @@ func Test_ConcurrentLeader(t *testing.T) {
 	}
 	wg.Wait()
 	if pass.Load() {
-		fmt.Println("The Do was unable to solve the concurrent in time")
-		return
+		t.Fatalf("The Do was unable to solve the concurrent in time")
 	}
 	fmt.Println("The Gorutinas, despite the margin of error, were resolved in time. Error tally: ", nErr.Load())
 	time.Sleep(1 * time.Second)
 	if err := once.Do(f, nil, 10, 100); err != nil {
-		fmt.Println("The value could not be obtained without an error after quickly resolving the calls that had errors")
+		t.Fatalf("The value could not be obtained without an error after quickly resolving the calls that had errors")
 	} else {
 		fmt.Println("The correct value was restored after the errors in the calls were quickly resolved")
 	}
@@ -127,6 +125,6 @@ func Test_ConcurrentRestore(t *testing.T) {
 		fmt.Println("t1: ", t1.Load())
 		fmt.Println("t2: ", t2.Load())
 	} else {
-		fmt.Println("The Do could not be reopened")
+		t.Fatalf("The Do could not be reopened")
 	}
 }
