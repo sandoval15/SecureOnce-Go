@@ -140,7 +140,7 @@ The remaining ~6.4x over `sync.Once` (8.427 ns vs 1.321 ns) is the real, irreduc
 
 |                                    | `sync.Once`         | `SecureOnce`                                                                 |
 | ---------------------------------- | -------------------- | ----------------------------------------------------------------------------- |
-| Fast path                          | 1 atomic read (~1.3 ns/op, 0 allocs) | 1 atomic read + 1 `CompareAndSwap` (~8.4 ns/op, 0 allocs — see [Benchmarks](#benchmarks)) |
+| Fast path                          | 1 atomic read (~1.3 ns/op, 0 allocs) | 1 atomic read + 1 `CompareAndSwap` + `s != nil` (~8.4 ns/op, 0 allocs — see [Benchmarks](#benchmarks)) |
 | Retry after error                  | No (stays "spent")   | Yes, on the next call                                                          |
 | Self-recovery / reopening          | No                   | Yes, via async escape function                                                 |
 | Concurrent calls while open        | Each blocks on the internal lock, only the first runs `f` | Coalesced via leader/follower: only the leader runs `f`, followers reuse its result |

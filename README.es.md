@@ -140,7 +140,7 @@ La diferencia restante de ~6.4x contra `sync.Once` (8.427 ns vs 1.321 ns) es el 
 
 |                                       | `sync.Once`             | `SecureOnce`                                                                        |
 | -------------------------------------- | ------------------------- | -------------------------------------------------------------------------------------- |
-| Fast path                              | 1 lectura atómica (~1.3 ns/op, 0 allocs) | 1 lectura atómica + 1 `CompareAndSwap` (~8.4 ns/op, 0 allocs — ver [Benchmarks](#benchmarks)) |
+| Fast path                              | 1 lectura atómica (~1.3 ns/op, 0 allocs) | 1 lectura atómica + 1 `CompareAndSwap` + `s != nil` (~8.4 ns/op, 0 allocs — ver [Benchmarks](#benchmarks)) |
 | Reintento tras error                    | No (queda "gastado")       | Sí, en la próxima llamada                                                               |
 | Autorrecuperación / reapertura          | No                         | Sí, vía función de escape asíncrona                                                     |
 | Llamadas concurrentes mientras está abierto | Cada una espera el lock interno, solo la primera ejecuta `f` | Coalescidas vía líder/seguidoras: solo el líder ejecuta `f`, las seguidoras reutilizan su resultado |
