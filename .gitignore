@@ -1,0 +1,8 @@
+# Claude Code local state
+.claude/
+
+# Go build and test output
+*.exe
+*.test
+*.out
+*.prof

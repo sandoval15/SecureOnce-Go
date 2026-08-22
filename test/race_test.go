@@ -1,6 +1,7 @@
 package test
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -10,12 +11,74 @@ import (
 	so "github.com/sandoval15/SecureOnce-Go"
 )
 
+// The zero value must be usable with no constructor and no lazy init, exactly
+// like sync.Once.
+func Test_ZeroValueIsUsable(t *testing.T) {
+	var once so.SecureOnce
+	if err := once.Do(func() error { return nil }); err != nil {
+		t.Fatalf("first Do on a zero value returned %v, want nil", err)
+	}
+	if err := once.Do(func() error { t.Fatal("f ran twice"); return nil }); err != nil {
+		t.Fatalf("fast path returned %v, want nil", err)
+	}
+}
+
+// Coalescing must hand followers the leader's actual result. A follower that
+// silently gets nil while the leader failed is worse than no coalescing at all.
+func Test_FollowersReceiveLeaderError(t *testing.T) {
+	var once so.SecureOnce
+	var wg sync.WaitGroup
+	var runs atomic.Int32
+	var entered atomic.Int32
+
+	want := errors.New("leader failed")
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	f := func() error {
+		runs.Add(1)
+		close(started)
+		<-release
+		return want
+	}
+
+	wg.Add(1)
+	go func() { defer wg.Done(); once.Do(f) }()
+	<-started // a leader is now provably inside f
+
+	const followers = 500
+	got := make([]error, followers)
+	for i := range followers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			entered.Add(1)
+			got[i] = once.Do(f)
+		}()
+	}
+	for entered.Load() < followers { // let every follower reach Do
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond) // and park inside it
+	close(release)
+	wg.Wait()
+
+	for i, e := range got {
+		if !errors.Is(e, want) {
+			t.Fatalf("follower %d got %v, want %v", i, e, want)
+		}
+	}
+	if r := runs.Load(); r != 1 {
+		t.Fatalf("f ran %d times, want 1: followers did not coalesce", r)
+	}
+}
+
 func Test_ConcurrentOnceAndRetry(t *testing.T) {
 	var once so.SecureOnce
 	var wg sync.WaitGroup
-	var num int
+	var num int // guarded by the leader role, never run concurrently with itself
 
-	for i:=0; i<=10000; i++ {
+	for range 10001 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -25,61 +88,68 @@ func Test_ConcurrentOnceAndRetry(t *testing.T) {
 					return fmt.Errorf("error")
 				}
 				return nil
-			}, nil, 10, 100)
+			})
 		}()
 	}
-
 	wg.Wait()
-	if num > 10 {
-		t.Fatalf("There should be a maximum of 10 attempts: %d", num)
-	} else {
-		fmt.Printf("It ran successfully only once after a maximum of 10 retries: %d", num)
+
+	if num != 10 {
+		t.Fatalf("f must run exactly 10 times (9 failures + 1 success), ran %d", num)
 	}
 }
 
+// Coalescing under contention: thousands of callers collapse onto very few real
+// executions of f, and the once still retries correctly once f can succeed.
+//
+// Deliberately gated on a channel rather than a wall clock: the property under
+// test is coalescing, not whether the scheduler meets a deadline.
 func Test_ConcurrentLeader(t *testing.T) {
 	var once so.SecureOnce
 	var wg sync.WaitGroup
-	var pass atomic.Bool
-
+	var runs atomic.Int32
 	var nErr atomic.Int32
-	var round atomic.Int32
+	var entered atomic.Int32
 
-	var f = func() error {
-		n := round.Add(1)
-		start := time.Now()
-		time.Sleep(2 * time.Second)
-		fmt.Printf("round #%d start t=%v, pass=%v\n", n, start, pass.Load())
-		if !pass.Load() {
-			return fmt.Errorf("error")
-		}
-		return nil
+	want := errors.New("not ready yet")
+	release := make(chan struct{})
+
+	f := func() error {
+		runs.Add(1)
+		<-release
+		return want
 	}
 
-	pass.Store(false)
-
-	go func() {
-		time.Sleep(3 * time.Second)
-		pass.Store(true)
-		}()
-	
-	for i:=0; i<=10000; i++ {
+	const n = 10001
+	for range n {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := once.Do(f, nil, 10, 100); err != nil { nErr.Add(1) }
+			entered.Add(1)
+			if err := once.Do(f); err != nil {
+				if !errors.Is(err, want) {
+					t.Errorf("caller got %v, want %v", err, want)
+				}
+				nErr.Add(1)
+			}
 		}()
 	}
-	wg.Wait()
-	if pass.Load() {
-		t.Fatalf("The Do was unable to solve the concurrent in time")
+	for entered.Load() < n {
+		time.Sleep(time.Millisecond)
 	}
-	fmt.Println("The Gorutinas, despite the margin of error, were resolved in time. Error tally: ", nErr.Load())
-	time.Sleep(1 * time.Second)
-	if err := once.Do(f, nil, 10, 100); err != nil {
-		t.Fatalf("The value could not be obtained without an error after quickly resolving the calls that had errors")
-	} else {
-		fmt.Println("The correct value was restored after the errors in the calls were quickly resolved")
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if r := runs.Load(); r > 5 {
+		t.Fatalf("f ran %d times for %d callers: coalescing is not working", r, n)
+	}
+	if nErr.Load() != n {
+		t.Fatalf("%d callers reported an error, want all %d", nErr.Load(), n)
+	}
+	t.Logf("%d callers collapsed onto %d execution(s) of f", n, runs.Load())
+
+	if err := once.Do(func() error { return nil }); err != nil {
+		t.Fatalf("retry after the failures returned %v, want nil", err)
 	}
 }
 
@@ -87,44 +157,219 @@ func Test_ConcurrentRestore(t *testing.T) {
 	var once so.SecureOnce
 	var wg sync.WaitGroup
 	var pass atomic.Bool
-
 	var tr atomic.Bool
 	var t1 atomic.Int32
 	var t2 atomic.Int32
 
-	f := func() bool { return pass.CompareAndSwap(true, false) }
+	// CompareAndSwap so the transition is claimed exactly once.
+	once.SetReset(func() bool { return pass.CompareAndSwap(true, false) }, 10, 100*time.Millisecond)
 
-	pass.Store(false)
 	tr.Store(true)
-
 	go func() {
 		time.Sleep(9 * time.Millisecond)
 		pass.Store(true)
 		tr.Store(false)
 	}()
 
-	for i:=0; i<=50000; i++ {
+	const n = 50001
+	for range n {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			err := once.Do(func() error {
+			if err := once.Do(func() error { return nil }); err == nil {
 				if tr.Load() {
-					fmt.Println("First task completed")
+					t1.Add(1)
 				} else {
-					fmt.Println("New task completed after a restart")
+					t2.Add(1)
 				}
-				return nil
-			}, &f, 10, 100)
-			if err == nil { if tr.Load() { t1.Add(1) } else { t2.Add(1) } }
+			}
 		}()
 	}
-
 	wg.Wait()
-	if t1.Load() != 0 && t2.Load() != 0 {
-		fmt.Println("The Do was able to reopen while the gorutinas were still running")
-		fmt.Println("t1: ", t1.Load())
-		fmt.Println("t2: ", t2.Load())
-	} else {
-		t.Fatalf("The Do could not be reopened")
+
+	if t1.Load() == 0 || t2.Load() == 0 {
+		t.Fatalf("the once did not reopen mid-flight (before=%d, after=%d)", t1.Load(), t2.Load())
 	}
+	if got := t1.Load() + t2.Load(); got != n {
+		t.Fatalf("accounted for %d callers, want %d: a caller was lost or double counted", got, n)
+	}
+	t.Logf("reopened mid-flight: %d callers before, %d after", t1.Load(), t2.Load())
+}
+
+func Test_PanicInDoBecomesError(t *testing.T) {
+	var once so.SecureOnce
+
+	err := once.Do(func() error { panic("boom") })
+	if err == nil {
+		t.Fatal("a panic inside f must surface as an error")
+	}
+	t.Logf("string panic -> %v", err)
+
+	sentinel := errors.New("sentinel")
+	if err = once.Do(func() error { panic(sentinel) }); !errors.Is(err, sentinel) {
+		t.Fatalf("an error panic must be preserved as-is, got %v", err)
+	}
+
+	// The once must still be open: a panic is a failure, not a completion.
+	if err := once.Do(func() error { return nil }); err != nil {
+		t.Fatalf("retry after panic returned %v, want nil", err)
+	}
+}
+
+// A panic must not strand the leader role, or every later caller blocks forever.
+func Test_PanicDoesNotLeakLeaderRole(t *testing.T) {
+	var once so.SecureOnce
+	var wg sync.WaitGroup
+
+	once.Do(func() error { panic("boom") })
+
+	done := make(chan struct{})
+	go func() {
+		for range 200 {
+			wg.Add(1)
+			go func() { defer wg.Done(); once.Do(func() error { return nil }) }()
+		}
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("callers blocked after a panic: the leader role was leaked")
+	}
+}
+
+// Followers waiting on a leader that panics must be released with its error,
+// not left parked on the channel.
+func Test_FollowersReleasedWhenLeaderPanics(t *testing.T) {
+	var once so.SecureOnce
+	var wg sync.WaitGroup
+	var entered atomic.Int32
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		once.Do(func() error { close(started); <-release; panic("boom") })
+	}()
+	<-started
+
+	const followers = 100
+	got := make([]error, followers)
+	for i := range followers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			entered.Add(1)
+			got[i] = once.Do(func() error { return nil })
+		}()
+	}
+	for entered.Load() < followers {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("followers were never released after the leader panicked")
+	}
+	for i, e := range got {
+		if e == nil {
+			t.Fatalf("follower %d got nil, want the recovered panic from its leader", i)
+		}
+	}
+}
+
+func Test_PanicInEscapeFunctionIsContained(t *testing.T) {
+	var once so.SecureOnce
+	var polled atomic.Int32
+
+	once.SetReset(func() bool { polled.Add(1); panic("escape boom") }, 5, time.Millisecond)
+	once.Do(func() error { return nil })
+	once.Do(func() error { return nil }) // triggers the revalidation cycle
+	time.Sleep(100 * time.Millisecond)
+
+	if polled.Load() == 0 {
+		t.Fatal("the escape function was never polled")
+	}
+	// The panic is swallowed, so the once stays closed and stays usable.
+	if err := once.Do(func() error { t.Fatal("f ran after an escape panic"); return nil }); err != nil {
+		t.Fatalf("Do returned %v after an escape panic, want nil", err)
+	}
+}
+
+func Test_EscapeFunctionReopens(t *testing.T) {
+	var once so.SecureOnce
+	var runs atomic.Int32
+	var reopen atomic.Bool
+
+	f := func() error { runs.Add(1); return nil }
+
+	once.SetReset(func() bool { return reopen.CompareAndSwap(true, false) }, 20, 5*time.Millisecond)
+	once.Do(f)
+	once.Do(f)
+	if runs.Load() != 1 {
+		t.Fatalf("f ran %d times while the once was closed, want 1", runs.Load())
+	}
+
+	reopen.Store(true)
+	deadline := time.Now().Add(2 * time.Second)
+	for runs.Load() < 2 && time.Now().Before(deadline) {
+		once.Do(f)
+		time.Sleep(5 * time.Millisecond)
+	}
+	if runs.Load() < 2 {
+		t.Fatal("the escape function returned true but the once never reopened")
+	}
+}
+
+// The escape function must survive a reopen. If it were cleared, self-recovery
+// would be a one-shot, which is the opposite of what this type promises.
+func Test_ReopenIsRepeatable(t *testing.T) {
+	var once so.SecureOnce
+	var runs atomic.Int32
+
+	f := func() error { runs.Add(1); return nil }
+	once.SetReset(func() bool { return true }, 1, time.Millisecond)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for runs.Load() < 4 && time.Now().Before(deadline) {
+		once.Do(f)
+		time.Sleep(5 * time.Millisecond)
+	}
+	if runs.Load() < 4 {
+		t.Fatalf("f ran only %d times: reopening is not repeatable", runs.Load())
+	}
+	t.Logf("reopened repeatedly without re-registering the escape function (%d runs)", runs.Load())
+}
+
+func Test_StopResetCancelsCycle(t *testing.T) {
+	var once so.SecureOnce
+	var polled atomic.Int32
+
+	// 50 polls x 20ms = 1s if the cycle is never cut short.
+	once.SetReset(func() bool { polled.Add(1); return false }, 50, 20*time.Millisecond)
+	once.Do(func() error { return nil })
+	once.Do(func() error { return nil }) // starts the cycle
+
+	time.Sleep(60 * time.Millisecond)
+	once.StopReset()
+	time.Sleep(100 * time.Millisecond)
+
+	stopped := polled.Load()
+	time.Sleep(300 * time.Millisecond)
+	if after := polled.Load(); after != stopped {
+		t.Fatalf("the escape function was polled %d more times after StopReset", after-stopped)
+	}
+	if stopped >= 50 {
+		t.Fatalf("the cycle ran to completion (%d polls): StopReset had no effect", stopped)
+	}
+	t.Logf("cycle cut short after %d of 50 polls", stopped)
 }
