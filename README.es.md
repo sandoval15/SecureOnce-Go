@@ -4,7 +4,7 @@
 
 `SecureOnce` es una adaptación de `sync.Once` de la librería estándar de Go, pensada para los casos en los que necesitás ejecutar algo **una sola vez**, como con el `Once` original, pero donde ese "una sola vez" **no es del todo definitivo**: si las condiciones que permitieron cerrar el `Once` dejan de cumplirse, `SecureOnce` se reabre solo, sin que tengas que gestionar ese estado a mano.
 
-Mantiene el fast path libre de asignaciones y dentro de ~2.3x del `sync.Once` nativo, a cambio de un poco más de memoria y cómputo en segundo plano.
+Mantiene el fast path libre de asignaciones y dentro de ~3x del `sync.Once` nativo, a cambio de un poco más de memoria y cómputo en segundo plano.
 
 ## Motivación
 
@@ -61,7 +61,7 @@ func (o *SecureOnce) StopReset()
   - `poll int32` — cuántas veces sondea `s` un ciclo de revalidación.
   - `interval time.Duration` — cuánto duerme entre sondeos.
 
-  La función de escape **permanece registrada a través de las reaperturas**, así que la autorrecuperación sigue funcionando durante toda la vida del `SecureOnce` sin tener que volver a registrar nada. `SetReset` **no hace nada una vez que el `Once` ya cerró**: registrala antes del primer `Do` exitoso.
+  La función de escape **permanece registrada a través de las reaperturas**, así que la autorrecuperación sigue funcionando durante toda la vida del `SecureOnce` sin tener que volver a registrar nada. `SetReset` se puede llamar **en cualquier momento — antes o después de que el `Once` haya cerrado — y tantas veces como haga falta**: gana la llamada más reciente. Un ciclo que ya está en curso termina con la política con la que arrancó, y el siguiente toma la nueva. Pasar una función de escape `nil` desactiva la revalidación.
 - **`StopReset()`**: cancela un ciclo de revalidación en curso antes de que agote sus `poll` sondeos. Útil si ya sabés externamente que la condición cambió y no querés esperar el intervalo restante. El pedido es **persistente**: si no hay ningún ciclo en curso, lo consume el primer sondeo del siguiente.
 
 El valor cero de `SecureOnce` ya está listo para usarse, igual que `sync.Once`. No necesita constructor.
@@ -82,7 +82,7 @@ El valor cero de `SecureOnce` ya está listo para usarse, igual que `sync.Once`.
 2. **Una vez cerrado** (`done == true`):
 
    - Las llamadas siguientes van por el fast path: dos lecturas atómicas y `return nil`, sin tocar el mutex ni volver a ejecutar `f`.
-   - En ese mismo paso, si hay una función de escape registrada y no hay ya una revalidación en curso, se dispara una única goroutine que sondea la función de escape hasta `poll` veces, durmiendo `interval` entre sondeos — en lugar de lanzar una goroutine nueva en cada llamada al fast path. Esto acota cuántas goroutines se crean bajo tasas de llamada altas.
+   - En ese mismo paso, si hay una política registrada y no hay ya una revalidación en curso, se dispara una única goroutine que sondea la función de escape hasta `poll` veces, durmiendo `interval` entre sondeos — en lugar de lanzar una goroutine nueva en cada llamada al fast path. Esto acota cuántas goroutines se crean bajo tasas de llamada altas.
    - Si la función de escape devuelve `true` en algún sondeo, el `Once` se reabre inmediatamente (`done` vuelve a `false`) y deja de sondear. Una llamada futura a `Do` va a ejecutar `f` desde cero. Como la revalidación es asíncrona, la llamada que *dispara* el ciclo igual devuelve `nil` — la reapertura la observa una llamada **posterior**.
    - `StopReset()` puede llamarse en cualquier momento para cortar un ciclo de sondeo desde afuera.
 
@@ -92,7 +92,9 @@ El valor cero de `SecureOnce` ya está listo para usarse, igual que `sync.Once`.
 - Solo una goroutine puede ser líder a la vez, gestionado con `thereIsLeader` (un `atomic.Bool` con `CompareAndSwap`). **`f` se ejecuta fuera del mutex** — el líder libera el lock antes de llamarla. Lo que serializa las ejecuciones de `f` es el rol de líder, no el lock; el lock es lo que provee la relación *happens-before* entre la ejecución de un líder y la del siguiente, así que el estado que toca `f` no necesita sincronización propia.
 - Cada generación de single-flight tiene su **propia ronda** (un canal más un espacio para el resultado). El líder escribe el resultado y después cierra el canal, ambas cosas bajo el mutex; el cierre de un canal ocurre-antes de cada recepción sobre él, así que todos los seguidores ven esa escritura. Como la ronda es por generación, un seguidor desplanificado entre su recepción y la lectura del resultado no puede observar el resultado de un líder *posterior*.
 - Solo puede haber una goroutine de revalidación en curso a la vez, gestionado con `checkReset` (un `atomic.Bool` con `CompareAndSwap`).
-- La función de escape la copia el `SecureOnce` en `SetReset` y se guarda con `atomic.Pointer`. El llamador no conserva estado compartido, así que no hay forma de que un llamador entre en carrera con la goroutine de revalidación reasignándola.
+- La función de escape la copia el `SecureOnce` en `SetReset`. El llamador no conserva estado compartido, así que no hay forma de que un llamador entre en carrera con la goroutine de revalidación reasignándola.
+- La política (función de escape, cantidad de sondeos, intervalo) se publica como **un único valor inmutable detrás de un solo `atomic.Pointer`**, no como tres atómicos independientes. Eso es lo que hace seguro un `SetReset` concurrente: un lector nunca puede emparejar una función de escape recién puesta con un conteo de sondeos viejo. Un ciclo de revalidación carga ese puntero una sola vez al arrancar y corre entero sobre esa foto, así que una política cambiada a mitad de ciclo nunca produce una configuración mezclada.
+- Un `SecureOnce` que nunca llama a `SetReset` no tiene política alguna. El fast path lo verifica antes de tocarla, así que un uso como `Once` común nunca dereferencia una política nil.
 - Un panic dentro de `f` lo recupera el líder y se convierte en el `error` devuelto; no tumba al llamador, todos los seguidores en espera se liberan con ese mismo error, el rol de líder no se filtra, y el `SecureOnce` sigue abierto para que la próxima llamada reintente.
 - Un panic dentro de la función de escape `s` también se recupera, pero **no** se convierte en error — solo se imprime por stdout y se descarta. En ese caso el `SecureOnce` sigue cerrado. Mantené `s` libre de panics si dependés de ella para disparar una reapertura.
 
@@ -102,7 +104,8 @@ El valor cero de `SecureOnce` ya está listo para usarse, igual que `sync.Once`.
 var once secureonce.SecureOnce
 
 func init() {
-    // Lógica de escape: solo booleana, liviana. Se registra una vez y listo.
+    // Lógica de escape: solo booleana, liviana. También se puede registrar
+    // después del primer Do, o reemplazar más tarde — gana la más reciente.
     once.SetReset(
         func() bool { return configDesactualizada() },
         10,                     // sondear la función de escape hasta 10 veces por ciclo
@@ -142,38 +145,54 @@ En resumen: la función de escape es una señal, no un lugar donde hacer trabajo
 
 ## Benchmarks
 
-Medido con `go test -bench=. -benchmem`, comparando el fast path de `SecureOnce` (el `Once` ya cerrado, la función de escape resolviendo `false`) contra `sync.Once`, en un Intel i5-8265U. Estos números salieron de iterar de verdad sobre la forma de la API, no solo de la intención — cada fila es una medición real tomada mientras se rastreaba de dónde venía el costo:
+Medido con `go test -bench=. -benchmem -benchtime=3s -count=5` en un Intel i5-8265U, comparando el fast path de `SecureOnce` (el `Once` ya cerrado, la función de escape resolviendo `false`) contra `sync.Once`. Medianas de cinco corridas:
 
-| Variante | ns/op | B/op | allocs/op |
+| Fast path | ns/op | vs `sync.Once` | B/op | allocs/op |
+| --- | --- | --- | --- | --- |
+| `sync.Once` (línea base de la stdlib) | 1.778 | 1.0x | 0 | 0 |
+| `SecureOnce`, sin política registrada | 4.320 | 2.4x | 0 | 0 |
+| `SecureOnce`, con política registrada | 5.171 | 2.9x | 0 | 0 |
+
+| Fast path, `RunParallel` (8 hilos) | ns/op | vs `sync.Once` |
+| --- | --- | --- |
+| `sync.Once` (línea base de la stdlib) | 0.5078 | 1.0x |
+| `SecureOnce`, con política registrada | 1.713 | 3.4x |
+
+### Cómo se llegó hasta acá
+
+Estos números salieron de iterar de verdad sobre la forma de la API, no solo de la intención — cada fila de abajo es una medición real tomada mientras se rastreaba de dónde venía el costo. **Los ns/op absolutos no son comparables entre filas**: se midieron en sesiones distintas, en una máquina con distinta carga. La proporción contra la línea base de `sync.Once` de la *misma* sesión es la cifra que significa algo.
+
+| Variante | ns/op | vs `sync.Once` (misma corrida) | allocs/op |
 | --- | --- | --- | --- |
-| `sync.Once` (línea base de la stdlib) | 1.362 | 0 | 0 |
-| v1 — `f func(*error)`, `s func() bool` por valor, goroutine de reset relanzada en cada llamada del fast path | 89.50 | 24 | 2 |
-| v1 con la goroutine de reset eliminada por completo (para aislar el costo de lanzarla) | 60.26 | 24 | 2 |
-| v2 — `f func() error`, `s *func() bool`, reset limitado | 8.427 | 0 | 0 |
-| v3 — función de escape sacada de `Do` y movida a `SetReset` | 8.151 | 0 | 0 |
-| **v4 (actual)** — lectura simple antes del CAS de `checkReset` | **3.165** | **0** | **0** |
+| v1 — `f func(*error)`, `s func() bool` por valor, goroutine de reset relanzada en cada llamada del fast path | 89.50 | 67.8x | 2 |
+| v1 con la goroutine de reset eliminada por completo (para aislar el costo de lanzarla) | 60.26 | 45.6x | 2 |
+| v2 — `f func() error`, `s *func() bool`, reset limitado | 8.427 | 6.4x | 0 |
+| v3 — función de escape sacada de `Do` y movida a `SetReset` | 8.151 | 6.0x | 0 |
+| v4 — lectura simple antes del CAS de `checkReset` | 3.165 | 2.3x | 0 |
+| **v5 (actual)** — política agrupada detrás de un solo `atomic.Pointer` | **5.171** | **2.9x** | **0** |
 
 **Lo que mostró v1 → v2:** sacar la goroutine de reset casi no movió `allocs/op` (seguían siendo 2). Así que la brecha de ~68x no era principalmente cuestión de planificación de goroutines — era **escape analysis**. El compilador de Go analiza el cuerpo entero de una función una sola vez, de forma estática. Como el `Do` original tomaba la dirección de sus parámetros en algún punto de su cuerpo (`o.escapeFunc.Store(&s)` para el closure, `f(&err)` para el puntero al error), el compilador tenía que asumir de forma conservadora que ambos podían escapar al heap en *cada* llamada, incluso en los call sites que nunca tocaban esa rama. Cambiar `f` para que devuelva `error` directamente, y sacar los address-of del cuerpo de `Do`, es lo que llevó `allocs/op` a cero.
 
 **Por qué v3:** recibir `s *func() bool` mantenía a `Do` libre de asignaciones, pero solo empujándole el puntero al llamador — que entonces tenía que mantener la función de escape en una variable viva y podía reasignarla mientras la goroutine de revalidación la estaba dereferenciando. `go test -race` marcó eso como un data race real. Mover el registro a `SetReset` deja el address-of en una función que no está en el hot path, así que `Do` se queda en 0 allocs *y* el llamador no conserva estado compartido.
 
-**Lo que mostró v3 → v4, y por qué el número monohilo mentía:** el mismo benchmark corrido en paralelo cuenta una historia muy distinta.
+**Lo que mostró v3 → v4, y por qué el número monohilo mentía:** el mismo benchmark corrido en paralelo contaba una historia muy distinta.
 
-| Variante | ns/op (`RunParallel`, 8 hilos) |
-| --- | --- |
-| `sync.Once` | 0.2652 |
-| v3 — `CompareAndSwap` incondicional en el fast path | 25.26 |
-| **v4 (actual)** — lectura simple antes del CAS | **0.8389** |
+| Variante | ns/op (`RunParallel`, 8 hilos) | vs `sync.Once` (misma corrida) |
+| --- | --- | --- |
+| v3 — `CompareAndSwap` incondicional en el fast path | 25.26 | 95x |
+| v4 — lectura simple antes del CAS | 0.8389 | 3.2x |
 
 Un `CompareAndSwap` es una escritura *exclusiva* sobre una línea de caché incluso cuando falla. Con todos los núcleos ejecutando `Do` en un loop, esa línea rebota entre núcleos, y el fast path se derrumbaba a ~95x más lento que `sync.Once` — justo bajo la concurrencia para la que existe un `Once`. Poner el CAS detrás de un `Load` simple devuelve el caso común a una lectura *compartida*, y el costo en paralelo cae ~30x. La semántica no cambia: perder esa carrera solo saltea un disparo de revalidación, y la llamada siguiente arranca el ciclo igual.
 
-La brecha que queda contra `sync.Once` (3.165 ns vs 1.362 ns en serie, 0.84 ns vs 0.27 ns en paralelo) es el costo irreducible de las lecturas atómicas extra que deciden si hay que arrancar la revalidación. Para cualquier cosa que no se mida en nanosegundos de un solo dígito, esa diferencia es despreciable en la práctica.
+**Lo que costó v5, y por qué vale la pena:** agrupar la política detrás de un solo `atomic.Pointer` movió el fast path de 2.3x a 2.9x sobre `sync.Once`. Eso no es ruido — leer la función de escape ahora implica cargar un puntero *y* dereferenciarlo, un acceso a memoria extra en otra línea de caché, mientras que v4 leía el puntero a función directamente. Lo que se compra es correctitud que v4 no tenía: tres atómicos independientes permitían que un lector emparejara una función de escape recién puesta con un conteo de sondeos viejo, y `SetReset` solo se podía llamar antes de que el `Once` cerrara. Un solo puntero publica los tres campos como una unidad indivisible, que es justamente lo que hace seguro llamar a `SetReset` en cualquier momento, desde cualquier goroutine, tantas veces como quieras.
+
+Para cualquier cosa que no se mida en nanosegundos de un solo dígito, un fast path de ~5 ns es indistinguible de uno de ~1.8 ns.
 
 ## Trade-offs
 
 |                                    | `sync.Once`         | `SecureOnce`                                                                 |
 | ---------------------------------- | -------------------- | ----------------------------------------------------------------------------- |
-| Fast path                          | 1 lectura atómica (~1.4 ns/op, 0 allocs) | 2–3 lecturas atómicas (~3.2 ns/op, 0 allocs — ver [Benchmarks](#benchmarks)) |
+| Fast path                          | 1 lectura atómica (~1.8 ns/op, 0 allocs) | 2–3 lecturas atómicas (~5.2 ns/op, 0 allocs — ver [Benchmarks](#benchmarks)) |
 | Reintento tras error               | No (queda "gastado") | Sí, en la llamada siguiente                                                    |
 | Autorrecuperación / reapertura     | No                   | Sí, vía función de escape asíncrona, de forma repetible                        |
 | Llamadas concurrentes estando abierto | Cada una se bloquea en el lock interno, solo la primera ejecuta `f` | Coalescidas vía líder/seguidor: solo el líder ejecuta `f`, los seguidores reutilizan su resultado |
@@ -200,6 +219,9 @@ La brecha que queda contra `sync.Once` (3.165 ns vs 1.362 ns en serie, 0.84 ns v
 - **`Test_EscapeFunctionReopens`** — el `Once` sigue cerrado mientras la función de escape devuelve `false`, y se reabre cuando devuelve `true`.
 - **`Test_ReopenIsRepeatable`** — la función de escape sobrevive a una reapertura, así que la autorrecuperación sigue funcionando indefinidamente en vez de ser de un solo uso.
 - **`Test_StopResetCancelsCycle`** — `StopReset()` corta un ciclo de 50 sondeos, y no ocurre ningún sondeo más después.
+- **`Test_NoResetConfiguredIsSafe`** — 1000 goroutines martillan un `SecureOnce` que nunca registra una política. La config de revalidación es nil en ese estado, y el fast path no debe dereferenciarla.
+- **`Test_SetResetAfterDo`** — una política registrada *después* de que el `Once` ya cerró igual tiene efecto y lo reabre.
+- **`Test_SetResetIsReconfigurable`** — un segundo `SetReset` reemplaza al primero: la función de escape nueva empieza a sondearse y la reemplazada deja de hacerlo.
 
 Para correrlos:
 

@@ -373,3 +373,85 @@ func Test_StopResetCancelsCycle(t *testing.T) {
 	}
 	t.Logf("cycle cut short after %d of 50 polls", stopped)
 }
+
+// A SecureOnce that never registers a policy is just a Once, and must survive
+// the fast path: the revalidation config is nil in that state.
+func Test_NoResetConfiguredIsSafe(t *testing.T) {
+	var once so.SecureOnce
+	var wg sync.WaitGroup
+	var runs atomic.Int32
+
+	f := func() error { runs.Add(1); return nil }
+	for range 1000 {
+		wg.Add(1)
+		go func() { defer wg.Done(); once.Do(f) }()
+	}
+	wg.Wait()
+
+	if runs.Load() != 1 {
+		t.Fatalf("f ran %d times with no policy registered, want 1", runs.Load())
+	}
+}
+
+// The policy can be registered after the once has already closed.
+func Test_SetResetAfterDo(t *testing.T) {
+	var once so.SecureOnce
+	var runs atomic.Int32
+	var reopen atomic.Bool
+
+	f := func() error { runs.Add(1); return nil }
+	once.Do(f) // closes with no policy at all
+	once.Do(f)
+	if runs.Load() != 1 {
+		t.Fatalf("f ran %d times before any policy existed, want 1", runs.Load())
+	}
+
+	reopen.Store(true)
+	once.SetReset(func() bool { return reopen.CompareAndSwap(true, false) }, 20, 5*time.Millisecond)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for runs.Load() < 2 && time.Now().Before(deadline) {
+		once.Do(f)
+		time.Sleep(5 * time.Millisecond)
+	}
+	if runs.Load() < 2 {
+		t.Fatal("a policy registered after the once closed never took effect")
+	}
+}
+
+// The most recent SetReset wins; the replaced escape function stops being polled.
+func Test_SetResetIsReconfigurable(t *testing.T) {
+	var once so.SecureOnce
+	var first, second atomic.Int32
+
+	f := func() error { return nil }
+	// One poll per cycle, so a cycle starts and finishes between calls to Do.
+	once.SetReset(func() bool { first.Add(1); return false }, 1, time.Millisecond)
+	once.Do(f) // closes
+	once.Do(f) // runs a cycle under the first policy
+
+	deadline := time.Now().Add(2 * time.Second)
+	for first.Load() == 0 && time.Now().Before(deadline) {
+		once.Do(f)
+		time.Sleep(5 * time.Millisecond)
+	}
+	if first.Load() == 0 {
+		t.Fatal("the first escape function was never polled")
+	}
+
+	once.SetReset(func() bool { second.Add(1); return false }, 1, time.Millisecond)
+	time.Sleep(50 * time.Millisecond) // let any in-flight cycle drain
+	snapshot := first.Load()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for second.Load() == 0 && time.Now().Before(deadline) {
+		once.Do(f)
+		time.Sleep(5 * time.Millisecond)
+	}
+	if second.Load() == 0 {
+		t.Fatal("the replacement policy was ignored: SetReset is not reconfigurable")
+	}
+	if got := first.Load(); got != snapshot {
+		t.Fatalf("the replaced escape function was polled %d more times", got-snapshot)
+	}
+}

@@ -33,6 +33,17 @@ type round struct {
 	err  error
 }
 
+// resetConfig is the revalidation policy, published as one immutable unit.
+//
+// Grouping the three fields behind a single atomic pointer is what makes a
+// concurrent SetReset safe: a reader can never pair a new escape function with
+// a stale poll count, which three independent atomics would allow.
+type resetConfig struct {
+	escapeFunc func() bool
+	poll       int32
+	interval   int64 // nanoseconds
+}
+
 // SecureOnce runs a function exactly once while a condition holds. See the
 // package documentation for the full model. The zero value is ready to use;
 // do not copy a SecureOnce after first use.
@@ -46,9 +57,7 @@ type SecureOnce struct {
 
 	m sync.Mutex
 
-	escapeFunc atomic.Pointer[func() bool]
-	poll       atomic.Int32
-	interval   atomic.Int64 // nanoseconds
+	config atomic.Pointer[resetConfig]
 
 	// round is only ever written by a leader under m, and only read by a
 	// follower under m. Guaranteed non-nil whenever thereIsLeader is true.
@@ -72,12 +81,16 @@ type SecureOnce struct {
 // to poll it. Do never waits for that goroutine.
 func (o *SecureOnce) Do(f func() error) (err error) {
 	if o.done.Load() {
+		// config is nil until SetReset is called, which is the normal state for
+		// a SecureOnce used as a plain Once, so it must be checked before use.
+		//
 		// The plain Load in front of the CAS is not redundant: it keeps the
 		// common case a shared read instead of an exclusive write, so callers
 		// on different cores do not ping-pong this cache line on every call.
 		// Losing the race here only skips one revalidation trigger, and the
 		// next call starts the cycle anyway.
-		if o.escapeFunc.Load() != nil && !o.checkReset.Load() && o.checkReset.CompareAndSwap(false, true) {
+		if c := o.config.Load(); c != nil && c.escapeFunc != nil &&
+			!o.checkReset.Load() && o.checkReset.CompareAndSwap(false, true) {
 			go o.reset()
 		}
 		return nil
@@ -138,15 +151,17 @@ func (o *SecureOnce) Do(f func() error) (err error) {
 // a comparison, a flag read, an expiration check. Heavy or blocking work there
 // delays the reopen and desynchronizes the once from the state it represents.
 //
-// SetReset is a no-op once the SecureOnce has closed; register the escape
-// function before the first successful Do.
+// SetReset can be called at any point in the lifetime of a SecureOnce, before
+// or after it has closed, and as many times as needed: the most recent call
+// wins. A revalidation cycle already in flight finishes under the policy it
+// started with, and the next cycle picks up the new one. Passing a nil escape
+// function disables revalidation.
 func (o *SecureOnce) SetReset(s func() bool, poll int32, interval time.Duration) {
-	if o.done.Load() {
-		return
-	}
-	o.escapeFunc.Store(&s)
-	o.poll.Store(poll)
-	o.interval.Store(int64(interval))
+	o.config.Store(&resetConfig{
+		escapeFunc: s,
+		poll:       poll,
+		interval:   int64(interval),
+	})
 }
 
 // reset runs one revalidation cycle in its own goroutine. At most one cycle is
@@ -158,17 +173,18 @@ func (o *SecureOnce) reset() {
 			fmt.Println("panic recovered in escape function: ", r)
 		}
 	}()
-	f := o.escapeFunc.Load()
-	if f == nil {
+	// Loaded once: every field of the cycle must come from the same policy,
+	// even if SetReset publishes a new one while this cycle is running.
+	c := o.config.Load()
+	if c == nil || c.escapeFunc == nil {
 		return
 	}
-	fn := *f
-	d := time.Duration(o.interval.Load())
-	for range o.poll.Load() {
+	d := time.Duration(c.interval)
+	for range c.poll {
 		if o.stopReset.CompareAndSwap(true, false) {
 			return
 		}
-		if fn() {
+		if c.escapeFunc() {
 			o.done.Store(false)
 			return
 		}
